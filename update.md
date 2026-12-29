@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## 0.7.5 — recovery, concurrent edits and large backups
+
+- Userscript: keep the last useful snapshot on an empty clear. New snapshots track the paths and partitions touched by an interrupted switch. Manual recovery retains the original backup until verification succeeds and still accepts v1 snapshots.
+- Userscript: check Secure, explicit SameSite and session attributes even when a page rewrites a non-HttpOnly value. Retry failed capability probes on the next action, keep legacy 404 fallback, and let devices with delete permission delete without a shared secret.
+- Worker: preserve the revision history of deleted IDs across recreation. The admin page freezes a submitted edit and restores large legacy or current backups in bounded batches. Each batch commits separately. Redeploy the Worker for these changes.
+- 油猴脚本：重复清空空列表时保留有效备份。新快照记录切换涉及的路径和分区，手动恢复通过校验后才移除备份，仍可恢复旧版快照。
+- 油猴脚本：页面改写非 HttpOnly Cookie 时仍核对 Secure、显式 SameSite 与会话属性。能力探测失败后下次操作会重试，保留旧版 404 兼容。仅配置设备令牌时按授权删除云端记录。
+- Worker：删除后重建同一 ID 时延续版本号。管理页固定提交时的编辑内容，新旧大备份均可分批恢复，每批独立提交。请重新部署 Worker。
+
 ## 0.7.4 — cloud list resilience after idle periods
 
 - Worker: check the D1 schema with a read-only query and only run schema writes when something is missing; retry transient failures during this step. Previously every cold start issued schema writes without a retry, and a failure there surfaced as "Internal Server Error". Requires redeploying the Worker.

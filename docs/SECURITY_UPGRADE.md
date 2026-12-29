@@ -1,4 +1,4 @@
-# Security and compatibility upgrade (0.7.0)
+# Security and compatibility upgrade (0.7.x)
 
 ## Upgrade without resetting existing installations
 
@@ -11,6 +11,8 @@ Deploy the new Worker first, then update the userscript. **Do not change existin
 | New client + new Worker, shared secret | Existing settings work; safer cookie replacement, metadata, and conditional writes are used. The existing shared secret is still an instance-wide credential. |
 | New client + new Worker, device token | Uses authenticated v2 (HKDF + AES-GCM), record/operation restrictions, expiry and request replay rejection. No silent fallback to v1. |
 | New client + updated Node server | v1 with additive cookie attributes/metadata. Device tokens, v2, D1 storage encryption and Worker admin sessions are Worker-only. |
+
+Since 0.7.5 a missing `/capabilities` route (404) still permits legacy shared-secret use. A timeout, an invalid response or a server error stops the operation. The next attempt probes again. A returned record revision is honored even after a legacy fallback. A device token still requires v2 for every cloud action, including deletion.
 
 Changes a user will notice: saved secrets/backend paths are no longer filled into page controls; the configuration fields open in-panel dialogs (not `window.prompt`, which a page can replace) that never display the old secret; an empty entry keeps the current secret. Normal configuration export omits credentials and backend addresses; use the separate encrypted backup option to migrate them. Existing Base64 configurations still import with a confirmation. The additional optional clipboard grant may require script-manager approval. Cookie replacement/overwrites now require confirmation and verified results; since 0.7.1 a switch asks once and the page reloads only after the new cookies are verified. The main Receive button now follows the local/cloud preference. Errors (including expired cookies) are surfaced instead of reported as success.
 
@@ -47,6 +49,8 @@ Mutating v2 requests consume their request ID in D1 before the mutation. Retryin
 
 `createOnly: true` and `expectedRevision: n` are additive encrypted request-body fields. The revision predicate is evaluated atomically in the SQL write; a stale update cannot recreate a deleted record. The v1 compatibility path still allows the old unconditional upsert when these fields are absent.
 
+Starting with the 0.7.5 Worker, deleting a record also saves its last revision in the same D1 transaction. The automatically created `cookie_revision_history` table retains one ID digest and revision per distinct deleted ID, with no expiry. This is metadata and predictable IDs may still be recognizable. It contains no cookie values or URLs. Recreating an ID, including by import, starts above that revision. History is local to that database and only covers deletions handled by the updated Worker. Neither a fresh database restored from an export nor a deletion made before upgrade has the missing history. Reload old edits after a database restore.
+
 ## Optional application-layer encryption of D1 cookie payloads
 
 Set `STORAGE_KEYS` to a secret JSON object mapping key IDs to base64url-encoded **32 random bytes**, and set `STORAGE_KEY_ID` to the active ID. Example shape (not actual keys):
@@ -64,7 +68,9 @@ Rollback to an old Worker is safe only while storage encryption has never been e
 
 Unknown paths return inexpensive plaintext errors instead of executing PBKDF2. JSON/HTML responses use `Cache-Control: no-store`, no-referrer and nosniff; the Worker admin page has a nonce CSP, blocks framing and loads no third-party scripts/styles. The Node page likewise removes the CDN dependency/password persistence, but retains v1 admin authentication.
 
-New URL metadata is limited to 8,192 characters. The Worker caps encrypted requests at 8 MiB, cookies at 1,000 per record, a cookie name at 1,024 characters and a value at 16,384 characters; bulk imports at 10,000 records still share the byte limit. Serialized cookies per record are capped at 1,300,000 UTF-8 bytes, leaving room for optional encryption/base64 under D1's 2 MB row limit. D1's per-invocation query limits still apply to bulk imports. Split oversized backups; do not remove limits just to process untrusted input. The existing Node body limit is unchanged (2 MiB). New writes strip URL username/password/query/fragment. Previously persisted full URLs are not silently rewritten.
+New URL metadata is limited to 8,192 characters. The Worker caps encrypted requests at 8 MiB, cookies at 1,000 per record, a cookie name at 1,024 characters and a value at 16,384 characters. Bulk imports at 10,000 records still share the byte limit. Serialized cookies per record are capped at 1,300,000 UTF-8 bytes, leaving room for optional encryption/base64 under D1's 2 MB row limit. D1's per-invocation query limits still apply to bulk imports. The existing Node body limit is unchanged (2 MiB). New writes strip URL username/password/query/fragment. Previously persisted full URLs are not silently rewritten.
+
+The 0.7.5 Worker admin page imports both legacy and current backups in batches of up to 40 records, sized to fit the encrypted request limit. Smaller imports still use one transaction. **Each batch commits separately.** If interrupted, check the first unconfirmed batch before retrying, since it may already have committed. Keep the same file selected in the same page and retry to resume from that batch. Reloading or signing out clears progress. Keep other writers paused and take a backup first. The export and the browser's file decoding still need enough memory for the full backup. API clients sending their own imports must continue to respect the original per-request limits.
 
 An optional `RATE_LIMITER` Worker binding is honored. Configure a Cloudflare rate-limit binding/WAF for enforcement across isolates. The built-in bounded fallback (600 requests/minute/IP; 30/minute on login) is **best effort, per isolate**, not global abuse protection. Shared NATs can affect multiple users. Default observability disables full invocation URL logs and traces; existing account/dashboard overrides and old logs must be reviewed separately. No secrets should appear in custom logs.
 
@@ -75,6 +81,8 @@ The admin UI pages metadata (50 rows), fetches cookie bodies on demand and uses 
 Validation precedes deletion: source host (when supplied), cookie domain, name/path, expiry, Secure/SameSite, __Host-/__Secure- prefixes, duplicate identity and optional partition attributes. Host-only cookies are restored without a Domain attribute. Empty string values and unspecified SameSite are preserved on updated backends.
 
 Every GM_cookie callback error rejects. The previous state is persisted under a separate `cookie_share_recovery_<host>` key before mutation. Writes/deletions are verified by re-reading values and attributes; rollback is independently verified. Failure to restore is reported explicitly and the recovery backup is retained. Use the userscript menu to restore it. Recovery snapshots, like pre-existing local records, live in the script manager's local storage; they are not an encrypted local vault and may contain live credentials. Clear them after recovery when no longer needed. A successful manual Clear intentionally retains its recovery snapshot.
+
+The 0.7.5 local recovery format adds the target cookie identities, including paths and partition keys, without copying the incoming values. Recovery checks those targets as well as the original cookies. Ambiguous deletions stop recovery and leave the backup available. Clearing an already empty scope keeps the prior backup. Older v1 snapshots remain readable within the paths they recorded and the current URL. They cannot identify additional paths written during the interrupted switch. Non-HttpOnly page rewrites may change a cookie's value or expiry, but Secure, explicit SameSite, HttpOnly and session status must still match.
 
 GM_cookie has no cancellation API. On an operation timeout the outcome is uncertain: no success/automatic rollback claim is made, and the backup remains. Wait for browser activity to settle and inspect/recover manually. Web Locks serialize cookie mutations across tabs of the same origin when supported; a per-tab guard remains the fallback. These locks do **not** coordinate parent-domain cookies across different subdomain origins, nor prevent websites/background network responses from changing cookies. The app preserves the historical current-URL scope rather than broadly clearing all subdomains/paths.
 

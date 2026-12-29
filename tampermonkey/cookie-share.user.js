@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Cookie Share
 // @namespace    https://github.com/fangyuan99/cookie-share
-// @version      0.7.3
+// @version      0.7.4
 // @description  Sends and receives cookies with your friends
 // @author       fangyuan99,aBER
 // @match        *://*/*
@@ -3574,7 +3574,7 @@
       modal.className = "cookie-share-modal cookie-list-modal";
       modal.innerHTML = `
         <div class="cookie-share-container">
-          <button class="close-btn" aria-label="Close" onclick="return false;">${CLOSE_ICON_SVG}</button>
+          <button type="button" class="close-btn" aria-label="Close">${CLOSE_ICON_SVG}</button>
           <div class="title-container">
             <h1>${t("cookiesListTitle")}</h1>
           </div>

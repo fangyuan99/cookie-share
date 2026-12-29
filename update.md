@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## 0.7.4 — cloud list resilience after idle periods
+
+- Worker: check the D1 schema with a read-only query and only run schema writes when something is missing; retry transient failures during this step. Previously every cold start issued schema writes without a retry, and a failure there surfaced as "Internal Server Error". Requires redeploying the Worker.
+- Worker: error logs now include the underlying error message.
+- Userscript: remove an inline event handler from the Cookie List close button that triggered a (harmless) Content Security Policy error on strict sites.
+- Worker：先用只读查询检查 D1 表结构，仅在缺失时才执行建表写入，并对该步骤的瞬时失败自动重试；此前每次冷启动都会执行且不重试，失败时显示 "Internal Server Error"。需要重新部署 Worker。
+- Worker：错误日志现在包含具体错误信息。
+- 油猴脚本：移除 Cookie List 关闭按钮上的内联事件，消除严格 CSP 网站上的（无害）控制台报错。
+
 ## 0.7.3 — receive no longer fails on cookies the page rewrites
 
 - Fix receiving/switching failing with "Cookie verification failed; the browser did not preserve a cookie or its attributes." on sites whose scripts keep rewriting a cookie (e.g. ChatGPT's Datadog `_dd_s_v2`): the page could overwrite the cookie between writing and verification, which rolled back the whole switch. A non-HttpOnly cookie that is present but already carries a newer value/expiry is now treated as rewritten by the page; HttpOnly cookies (sessions, auth) are still verified strictly. Verification errors now name the cookie.

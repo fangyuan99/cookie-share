@@ -109,7 +109,7 @@ export function userscript({ initial = [], failSet, failDelete, failList, gmRequ
   });
   let source = readFileSync(new URL('../tampermonkey/cookie-share.user.js', import.meta.url), 'utf8');
   source = source.replace('  const dialogs = {', '  const dialogs = __testDialogs;\n  const __uiDialogs = {');
-  source = source.replace('  init();\n})();', `  globalThis.subject = { cookieManager, validateCookieImport, utils, transportCrypto, configManager, deviceCipher, api, capabilities, getTransportSecret, getServerUrl, configureSecret, configureServer };\n})();`);
+  source = source.replace('  init();\n})();', `  globalThis.subject = { cookieManager, validateCookieImport, utils, transportCrypto, configManager, deviceCipher, api, capabilities, getTransportSecret, getServerUrl, configureSecret, configureServer, ui, notification };\n})();`);
   vm.runInContext(source, context);
   return { subject: context.subject, saved, calls, dialogCalls, context, cookies: () => structuredClone(jar), addCookie };
 }

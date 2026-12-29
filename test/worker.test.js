@@ -442,6 +442,26 @@ describe("protocol contract vectors", () => {
 });
 
 describe('backward-compatible hardening', () => {
+  it('retires the revision on delete, including when an old client recreates the ID', async () => {
+    const id = 'recreatedAfterDelete';
+    expect((await sendCookies(id)).status).toBe(200);
+    const read = async () => decryptResponse(TRANSPORT_SECRET, await request('/receive-cookies/' + id));
+    const original = await read();
+    const removed = await request('/delete', {
+      method: 'DELETE', secret: TRANSPORT_SECRET, body: { key: id },
+    });
+    expect(removed.status).toBe(200);
+    expect((await sendCookies(id, 'https://example.com/new')).status).toBe(200);
+    const stale = await request('/send-cookies', {
+      method: 'POST', secret: TRANSPORT_SECRET,
+      body: { id, url: 'https://example.com/stale', cookies: sampleCookies, expectedRevision: original.revision },
+    });
+    expect(stale.status).toBe(409);
+    const recreated = await read();
+    expect(recreated.revision).toBeGreaterThan(original.revision);
+    expect(recreated.url).toBe('https://example.com/new');
+  });
+
   it('supports atomic conditional writes without changing legacy upserts', async () => {
     await sendCookies('conditional1');
     const create = await request('/send-cookies', { method: 'POST', secret: TRANSPORT_SECRET,

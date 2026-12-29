@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Cookie Share
 // @namespace    https://github.com/fangyuan99/cookie-share
-// @version      0.7.4
+// @version      0.7.5
 // @description  Sends and receives cookies with your friends
 // @author       fangyuan99,aBER
 // @match        *://*/*
@@ -197,6 +197,7 @@
       apiErrorNoCookiesToSend: "No cookies to send on the current page",
       apiErrorServerReturn: "Server returned error: {{status}}\n{{text}}",
       apiErrorNetwork: "Network request failed",
+      errorCapabilities: "Could not verify backend capabilities. Please retry.",
       apiErrorTimeout: "Request timeout",
       apiErrorInvalidData: "Invalid data format",
       apiErrorNoImport: "No cookies were successfully imported",
@@ -211,6 +212,7 @@
       errorVerifyNotRemoved: "Cookie verification failed: a previous cookie could not be removed.",
       errorVerifyFailed: "Cookie verification failed; the browser did not preserve a cookie or its attributes.",
       errorNoRecoveryBackup: "No recovery backup exists for this host.",
+      errorAmbiguousRecovery: "Recovery stopped because a different cookie shares the same name and path. The backup is still available.",
       errorRouteNotFound: "Not Found: check that the Base URL includes the correct PATH_SECRET",
       errorRecordOtherSite:
         "This record belongs to another site ({{host}}); nothing has been changed.",
@@ -380,6 +382,7 @@
       apiErrorNoCookiesToSend: "当前页面无 Cookie 可发送",
       apiErrorServerReturn: "服务器返回错误: {{status}}\n{{text}}",
       apiErrorNetwork: "网络请求失败",
+      errorCapabilities: "无法确认后端支持的功能，请重试。",
       apiErrorTimeout: "请求超时",
       apiErrorInvalidData: "无效的数据格式",
       apiErrorNoImport: "未能成功导入任何 Cookie",
@@ -394,6 +397,7 @@
       errorVerifyNotRemoved: "Cookie 校验失败：无法删除原有的 Cookie。",
       errorVerifyFailed: "Cookie 校验失败：浏览器未保留某个 Cookie 或其属性。",
       errorNoRecoveryBackup: "当前网站没有可用的恢复备份。",
+      errorAmbiguousRecovery: "其他 Cookie 使用了相同的名称和路径，无法安全删除。已停止恢复并保留备份。",
       errorRouteNotFound: "Not Found：请检查 Base URL 是否包含正确的 PATH_SECRET",
       errorRecordOtherSite: "该记录属于其他站点（{{host}}），未做任何更改。",
       errorAllCookiesExpired: "该记录中的 Cookie 均已过期，未做任何更改。",
@@ -744,7 +748,8 @@
     try {
       return await cookieCall('list', details);
     } catch (error) {
-      if (error.uncertain || !('partitionKey' in details)) throw error;
+      // Dropping an explicit partition would make recovery miss that cookie.
+      if (error.uncertain || !('partitionKey' in details) || details.partitionKey?.topLevelSite) throw error;
       const { partitionKey, ...rest } = details;
       return cookieCall('list', rest);
     }
@@ -873,6 +878,7 @@
       const queries = new Map();
       for (const cookie of extra) {
         const query = { url: cookieUrl(cookie), partitionKey: cookie.partitionKey || {} };
+        if (cookie.firstPartyDomain) query.firstPartyDomain = cookie.firstPartyDomain;
         queries.set(JSON.stringify(query), query);
       }
       for (const query of queries.values()) {
@@ -888,12 +894,9 @@
     // example analytics) are tolerated instead of failing the whole switch.
     // Page scripts keep rewriting some non-HttpOnly cookies (e.g. Datadog's
     // `_dd_s`, which carries a timestamp), so such a cookie may already hold a
-    // newer value by the time it is read back. The browser itself never changes
-    // a value it accepted, so a non-HttpOnly cookie that is present with a
-    // different value or expiry is treated as rewritten by the page, not as a
-    // failed write. HttpOnly cookies cannot be touched by page scripts and stay
-    // strictly checked.
-    async verify(expected, scope = expected, removed = []) {
+    // newer value by the time it is read back. Tolerate value and expiry churn
+    // only after verifying the cookie's identity and security attributes.
+    async verify(expected, scope = expected, removed = [], strictRemoval = false) {
       const actual = await this.readScope(scope);
       const actualMap = new Map(actual.map((c) => [cookieIdentity(c), c]));
       const expectedIds = new Set(expected.map(cookieIdentity));
@@ -904,23 +907,21 @@
         const observed = actualMap.get(id);
         if (expectedIds.has(id) || !observed) continue;
         // A page script re-created it after removal (only possible without HttpOnly).
-        if (!observed.httpOnly && observed.value !== cookie.value) continue;
+        if (!strictRemoval && !observed.httpOnly && observed.value !== cookie.value) continue;
         throw new Error(`${t('errorVerifyNotRemoved')} (${cookie.name})`);
       }
       for (const cookie of expected) {
         const observed = actualMap.get(cookieIdentity(cookie));
-        if (!observed || Boolean(observed.httpOnly) !== Boolean(cookie.httpOnly)) {
-          throw new Error(`${t('errorVerifyFailed')} (${cookie.name})`);
-        }
-        if (!cookie.httpOnly && (observed.value !== cookie.value || !expiryMatches(observed, cookie))) continue;
-        if (observed.value !== cookie.value ||
-            isHostOnlyCookie(observed) !== isHostOnlyCookie(cookie) ||
+        // Legacy records can omit expiry even with session=false. In that
+        // case set() does not specify an expiry, producing a session cookie.
+        const session = cookie.session === true || cookie.expirationDate == null;
+        if (!observed || Boolean(observed.httpOnly) !== Boolean(cookie.httpOnly) ||
             Boolean(observed.secure) !== Boolean(cookie.secure) ||
             // Browsers report an unspecified SameSite differently (unspecified,
             // lax or no_restriction), so only an explicit one is compared.
             (effectiveSameSite(cookie) !== 'unspecified' && effectiveSameSite(observed) !== effectiveSameSite(cookie)) ||
-            (cookie.session === true && observed.session !== true) ||
-            !expiryMatches(observed, cookie)) {
+            (observed.session ?? (observed.expirationDate == null)) !== session ||
+            (cookie.httpOnly && (observed.value !== cookie.value || !expiryMatches(observed, cookie)))) {
           throw new Error(`${t('errorVerifyFailed')} (${cookie.name})`);
         }
       }
@@ -931,28 +932,51 @@
     async replaceAll(input, emptyErrorMessage, sourceUrl) {
       // Validation must complete before acquiring a snapshot or deleting anything.
       const cookies = validateCookieImport(input, sourceUrl);
-      return withCookieMutation(() => this.replaceUnlocked(cookies, false));
+      return withCookieMutation(() => this.replaceUnlocked(cookies));
     },
 
-    async replaceUnlocked(cookies, retainBackup = false) {
-      const snapshot = await this.readScope(cookies);
-      const backup = JSON.stringify({ version: 1, url: window.location.origin,
-        createdAt: Date.now(), cookies: snapshot });
-      // Persist before the first mutation. Existing local records are never rewritten.
-      await GM_setValue(this.backupKey(), backup);
-      if (await GM_getValue(this.backupKey()) !== backup) throw new Error('Unable to save recovery backup; nothing has been changed.');
+    async replaceUnlocked(cookies, { retainBackup = false, recovery = null } = {}) {
+      // A timed-out write may have added a new path or partition absent from
+      // the old snapshot. On recovery, inspect both sets of identities, but
+      // leave unrelated cookies created since the interrupted operation alone.
+      const scope = [...cookies, ...(recovery?.targets || [])];
+      const affected = recovery?.targets && new Set(scope.map(cookieIdentity));
+      const readAffected = async (extra = []) => {
+        const current = await this.readScope([...scope, ...extra]);
+        if (!affected) return current;
+        // GM_cookie.delete cannot distinguish host-only and domain cookies
+        // at the same path. Never remove an unrelated cookie by accident.
+        const removalKey = (c) => JSON.stringify([c.name, c.path || '/', c.partitionKey?.topLevelSite || '',
+          Boolean(c.partitionKey?.hasCrossSiteAncestor), c.firstPartyDomain || '']);
+        const unrelated = new Set(current.filter((c) => !affected.has(cookieIdentity(c))).map(removalKey));
+        const selected = current.filter((c) => affected.has(cookieIdentity(c)));
+        if (selected.some((c) => unrelated.has(removalKey(c)))) throw new Error(t('errorAmbiguousRecovery'));
+        return selected;
+      };
+      const snapshot = await readAffected();
+      if (retainBackup && !snapshot.length) return 0;
+      if (!recovery) {
+        // Keep the original recovery file intact throughout manual recovery.
+        // The incoming values are unnecessary for locating partial writes.
+        const targets = cookies.map(({ name, domain, hostOnly, path, partitionKey, firstPartyDomain, secure }) =>
+          ({ name, domain, hostOnly, path, partitionKey, firstPartyDomain, secure }));
+        const backup = JSON.stringify({ version: 2, url: window.location.origin,
+          createdAt: Date.now(), cookies: snapshot, targets });
+        await GM_setValue(this.backupKey(), backup);
+        if (await GM_getValue(this.backupKey()) !== backup) throw new Error('Unable to save recovery backup; nothing has been changed.');
+      }
       try {
         for (const cookie of snapshot) await this.remove(cookie);
         for (const cookie of cookies) await this.set(cookie);
-        await this.verify(cookies, [...snapshot, ...cookies], snapshot);
+        await this.verify(cookies, [...snapshot, ...scope], recovery?.targets || snapshot, Boolean(recovery?.targets));
         if (!retainBackup) await GM_deleteValue(this.backupKey());
         return cookies.length;
       } catch (error) {
         if (error.uncertain) throw error; // A late callback may still mutate state.
         try {
-          for (const cookie of await this.readScope([...snapshot, ...cookies])) await this.remove(cookie);
+          for (const cookie of await readAffected(snapshot)) await this.remove(cookie);
           for (const cookie of snapshot) await this.set(cookie);
-          await this.verify(snapshot, [...snapshot, ...cookies], cookies);
+          await this.verify(snapshot, [...snapshot, ...scope], cookies);
         } catch (restoreError) {
           throw new Error(`${error.message}; RESTORE FAILED: ${restoreError.message}. Recovery backup retained.`);
         }
@@ -961,21 +985,26 @@
     },
 
     async clearAll() {
-      return withCookieMutation(() => this.replaceUnlocked([], true));
+      return withCookieMutation(() => this.replaceUnlocked([], { retainBackup: true }));
     },
 
     async restoreBackup() {
-      const raw = await GM_getValue(this.backupKey());
-      if (!raw) throw new Error(t('errorNoRecoveryBackup'));
-      const backup = JSON.parse(raw);
-      if (backup.url !== window.location.origin || !Array.isArray(backup.cookies)) throw new Error('Invalid backup origin/data');
-      // Preserve the original backup if a manual recovery attempt fails.
-      const saved = raw;
-      try {
-        if (backup.cookies.length) await this.replaceAll(backup.cookies, '', backup.url);
-        else await this.clearAll();
-        await GM_deleteValue(this.backupKey());
-      } catch (error) { await GM_setValue(this.backupKey(), saved); throw error; }
+      return withCookieMutation(async () => {
+        const raw = await GM_getValue(this.backupKey());
+        if (!raw) throw new Error(t('errorNoRecoveryBackup'));
+        const backup = JSON.parse(raw);
+        if (backup.url !== window.location.origin || !Array.isArray(backup.cookies) ||
+            ![1, 2].includes(backup.version) || (backup.version === 2 && !Array.isArray(backup.targets))) {
+          throw new Error('Invalid backup origin/data');
+        }
+        const cookies = backup.cookies.length ? validateCookieImport(backup.cookies, backup.url) : [];
+        // v1 only stored the old cookies. Preserve its current-URL semantics.
+        let targets = null;
+        if (backup.version === 2) {
+          targets = backup.targets.length ? validateCookieImport(backup.targets.map((c) => ({ ...c, value: '' })), backup.url) : [];
+        }
+        return this.replaceUnlocked(cookies, { recovery: { targets } });
+      });
     },
   };
 
@@ -1344,7 +1373,14 @@
         let existing = null;
         try {
           existing = await this.requestEncryptedJson({ method: 'GET', url: `${formattedUrl}/receive-cookies/${cookieId}`, transportSecret });
-        } catch (error) { if (error.status !== 404 && error.status !== 403) throw error; }
+        } catch (error) {
+          // A write-only device may create a new ID, but must never replace one blindly.
+          if (error.status !== 404 && !(error.status === 403 && caps.conditionalWrites)) throw error;
+        }
+        const hasRevision = Number.isSafeInteger(existing?.revision) && existing.revision > 0;
+        if (existing && (!existing.success || (caps.conditionalWrites && !hasRevision))) {
+          throw new Error(t('apiErrorInvalidData'));
+        }
         if (existing?.success && !(await dialogs.confirm({ title: t('dialogOverwriteTitle'),
           message: t('dialogOverwriteCloudMessage', { id: cookieId }), confirmText: t('overwriteButton'), danger: true }))) return { success: false, cancelled: true };
         if (!caps.cookieAttributes && cookies.some((c) => c.partitionKey || c.firstPartyDomain)) throw new Error(t('errorPartitionedUnsupported'));
@@ -1353,8 +1389,9 @@
         const wireCookies = cookies.map((c) => ({ ...c,
           sameSite: !caps.cookieAttributes && c.sameSite === 'unspecified' ? 'lax' : c.sameSite,
           ...(c.sameSite === 'unspecified' ? { sameSiteUnspecified: true } : {}) }));
-        const data = { id: cookieId, url: recordUrl(), cookies: wireCookies,
-          ...(caps.conditionalWrites ? (existing?.success ? { expectedRevision: existing.revision } : { createOnly: true }) : {}) };
+        const data = { id: cookieId, url: recordUrl(), cookies: wireCookies };
+        if (hasRevision) data.expectedRevision = existing.revision;
+        else if (!existing) data.createOnly = true; // Older servers ignore this additive field.
         return await this.requestEncryptedJson({
           method: "POST",
           url: `${formattedUrl}/send-cookies`,
@@ -3858,9 +3895,7 @@
                 this.showCookieList();
               } else {
                 const customUrl = GM_getValue(STORAGE_KEYS.CUSTOM_URL);
-                const transportSecret = GM_getValue(
-                  STORAGE_KEYS.TRANSPORT_SECRET,
-                );
+                const transportSecret = getTransportSecret();
                 if (!customUrl) {
                   notification.show(
                     t("notificationNeedServerAddress"),
@@ -3877,7 +3912,7 @@
                 }
                 await api.requestEncryptedJson({
                   method: "DELETE",
-                  url: `${customUrl}/delete`,
+                  url: `${utils.validateUrl(customUrl)}/delete`,
                   body: { key: cookieId },
                   transportSecret,
                 });
@@ -3954,21 +3989,33 @@
 
   async function capabilities(base) {
     base = utils.validateUrl(base);
-    if (!capabilityCache.has(base)) {
-      if (capabilityCache.size >= 8) capabilityCache.clear();
-      const promise = new Promise((resolve) => {
-        GM_xmlhttpRequest({ method: 'GET', url: base + '/capabilities', timeout: 5000,
-          anonymous: true, redirect: 'error',
-          onload: (response) => {
-            try {
-              const data = JSON.parse(response.responseText);
-              resolve(response.status === 200 && data.success && Array.isArray(data.protocolVersions) ? data : {});
-            } catch { resolve({}); }
-          }, ontimeout: () => resolve({}), onerror: () => resolve({}), onabort: () => resolve({}) });
-      });
-      capabilityCache.set(base, promise);
+    if (capabilityCache.has(base)) return capabilityCache.get(base);
+    if (capabilityCache.size >= 8) capabilityCache.clear();
+    const promise = new Promise((resolve, reject) => {
+      const fail = () => reject(new Error(t('errorCapabilities')));
+      GM_xmlhttpRequest({ method: 'GET', url: base + '/capabilities', timeout: 5000,
+        anonymous: true, redirect: 'error', ontimeout: fail, onerror: fail, onabort: fail,
+        onload: (response) => {
+          // Pre-0.7 servers may return an encrypted 404 for this unknown route.
+          if (response.status === 404) return resolve({});
+          if (response.status !== 200) return fail();
+          try {
+            const data = JSON.parse(response.responseText);
+            if (data?.success !== true || !Array.isArray(data.protocolVersions) ||
+                !data.protocolVersions.some((v) => v === 1 || v === 2)) return fail();
+            resolve(data);
+          } catch { fail(); }
+        } });
+    });
+    capabilityCache.set(base, promise);
+    let result;
+    try {
+      result = await promise;
+      return result;
+    } finally {
+      // Share in-flight probes, but never cache a failure or a legacy fallback.
+      if (!result?.protocolVersions && capabilityCache.get(base) === promise) capabilityCache.delete(base);
     }
-    return capabilityCache.get(base);
   }
 
   async function deviceCipher(secret, body, context, envelope) {

@@ -349,7 +349,7 @@ test('panel keystrokes and dialogs stay inside the shadow root', () => {
   assert.ok(!/(serverInput|transportInput)\.tabIndex = -1/.test(source));
   assert.ok(source.includes("if (event.key !== 'Enter' && event.key !== ' ') return;"));
   assert.equal(/window\.(prompt|confirm)\(|nativePrompt|nativeConfirm/.test(source), false);
-  assert.match(source, /@version\s+0\.7\.4/);
+  assert.match(source, /@version\s+0\.7\.5/);
 });
 
 test('a credential with 100 record IDs stays within the D1 parameter limit', async () => {

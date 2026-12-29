@@ -373,3 +373,32 @@ test('device mode rejects non-HTTPS backends before sending a token', async () =
   client.saved.set('cookie_share_custom_url', 'http://worker.test/legacy-path');
   await assert.rejects(client.subject.api.requestEncryptedJson({ method: 'GET', url: 'http://worker.test/legacy-path/receive-cookies/id' }), /HTTPS/);
 });
+
+test('an initialized D1 schema is never rewritten and transient cold-start failures are retried', async (t) => {
+  const url = 'https://example.test/path/list-cookies-by-host/example.com';
+  const secrets = { PATH_SECRET: 'path', ADMIN_PASSWORD: 'admin', TRANSPORT_SECRET: 'transport' };
+  const seeded = database();
+  assert.equal((await worker.fetch(new Request(url), { ...secrets, COOKIE_DB: seeded })).status, 200);
+
+  const logged = t.mock.method(console, 'error', () => {});
+  // Fresh wrapper objects simulate new isolates sharing the same database.
+  let failures = 0; let batches = 0;
+  const isolate = () => ({
+    prepare(sql) {
+      if (failures > 0) { failures--; throw new Error('D1_ERROR: transient'); }
+      return seeded.prepare(sql);
+    },
+    batch(statements) { batches++; return seeded.batch(statements); },
+  });
+  failures = 2;
+  const response = await worker.fetch(new Request(url), { ...secrets, COOKIE_DB: isolate() });
+  assert.equal(response.status, 200);
+  assert.equal(batches, 0);
+  assert.equal(logged.mock.callCount(), 2);
+  assert.equal(logged.mock.calls[0].arguments[1].error, 'D1_ERROR: transient');
+
+  failures = 3;
+  const env = { ...secrets, COOKIE_DB: isolate() };
+  assert.equal((await worker.fetch(new Request(url), env)).status, 500);
+  assert.equal((await worker.fetch(new Request(url), env)).status, 200, 'a failed initialization is not cached');
+});

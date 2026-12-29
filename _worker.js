@@ -200,7 +200,7 @@ function handleTopLevelError(error, request) {
     return jsonResponse(error.status, error.payload || { success: false, message: error.message });
   }
 
-  console.error("Unhandled worker error", error);
+  logError("Unhandled worker error", error);
 
   const message = "Internal Server Error";
   if (shouldReturnHtmlError(request)) {
@@ -538,17 +538,40 @@ async function handleImportAll(request, env, encryptionSecret) {
   }, encryptionSecret);
 }
 
+const SCHEMA_OBJECTS = SCHEMA_STATEMENTS.map((sql) => sql.match(/IF NOT EXISTS (\w+)/)[1]);
+const SCHEMA_RETRY_DELAYS_MS = [200, 800];
+
+// Read-only, so an already initialized database never needs a write on cold start.
+async function isSchemaReady(database) {
+  const { results } = await database.prepare("SELECT name, sql FROM sqlite_master WHERE type IN ('table', 'index')").all();
+  const existing = new Map(results.map((row) => [row.name, row.sql || '']));
+  return SCHEMA_OBJECTS.every((name) => existing.has(name)) && /\brevision\b/.test(existing.get('cookie_records'));
+}
+
+async function initializeSchema(database) {
+  if (await isSchemaReady(database)) return;
+  await database.batch(SCHEMA_STATEMENTS.map((statement) => database.prepare(statement)));
+  const { results } = await database.prepare('PRAGMA table_info(cookie_records)').all();
+  if (!results.some((column) => column.name === 'revision')) {
+    try { await database.prepare('ALTER TABLE cookie_records ADD COLUMN revision INTEGER NOT NULL DEFAULT 1').run(); }
+    catch (error) {
+      const check = await database.prepare('PRAGMA table_info(cookie_records)').all();
+      if (!check.results.some((column) => column.name === 'revision')) throw error;
+    }
+  }
+}
+
 async function ensureSchema(database) {
   let promise = schemaPromises.get(database);
   if (!promise) {
     promise = (async () => {
-      await database.batch(SCHEMA_STATEMENTS.map((statement) => database.prepare(statement)));
-      const { results } = await database.prepare('PRAGMA table_info(cookie_records)').all();
-      if (!results.some((column) => column.name === 'revision')) {
-        try { await database.prepare('ALTER TABLE cookie_records ADD COLUMN revision INTEGER NOT NULL DEFAULT 1').run(); }
+      // Every step is idempotent, so transient D1 failures are safe to retry.
+      for (let attempt = 0; ; attempt++) {
+        try { return await initializeSchema(database); }
         catch (error) {
-          const check = await database.prepare('PRAGMA table_info(cookie_records)').all();
-          if (!check.results.some((column) => column.name === 'revision')) throw error;
+          logError(`Schema initialization failed (attempt ${attempt + 1})`, error);
+          if (attempt >= SCHEMA_RETRY_DELAYS_MS.length) throw error;
+          await new Promise((resolve) => setTimeout(resolve, SCHEMA_RETRY_DELAYS_MS[attempt]));
         }
       }
     })();
@@ -556,6 +579,15 @@ async function ensureSchema(database) {
     promise.catch(() => schemaPromises.delete(database));
   }
   return promise;
+}
+
+// Workers Logs drops the message of a raw Error argument; log it as explicit fields.
+function logError(label, error) {
+  console.error(label, {
+    error: error instanceof Error ? error.message : String(error),
+    cause: error?.cause ? String(error.cause.message || error.cause) : undefined,
+    stack: error?.stack,
+  });
 }
 
 async function buildUpsertStatement(database, record, now) {
@@ -977,7 +1009,7 @@ async function encryptedJsonResponse(status, body, secret) {
 
 async function handleRequestError(error, routeSecret, useEncryptedResponse) {
   if (!(error instanceof HttpError)) {
-    console.error("Unhandled worker error", error);
+    logError("Unhandled worker error", error);
     error = new HttpError(500, "Internal Server Error", {
       success: false,
       error: "Internal Server Error",

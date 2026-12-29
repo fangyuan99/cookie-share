@@ -22,6 +22,7 @@ const SCHEMA_STATEMENTS = [
   "CREATE INDEX IF NOT EXISTS idx_cookie_records_host ON cookie_records(host)",
   "CREATE INDEX IF NOT EXISTS idx_cookie_records_updated_at ON cookie_records(updated_at DESC)",
   "CREATE INDEX IF NOT EXISTS idx_cookie_records_host_updated ON cookie_records(host, updated_at DESC, id ASC)",
+  "CREATE TABLE IF NOT EXISTS cookie_revision_history (id_hash TEXT PRIMARY KEY, last_revision INTEGER NOT NULL)",
   "CREATE TABLE IF NOT EXISTS admin_sessions (token_hash TEXT PRIMARY KEY, expires_at INTEGER NOT NULL)",
   "CREATE INDEX IF NOT EXISTS idx_admin_sessions_expiry ON admin_sessions(expires_at)",
   "CREATE TABLE IF NOT EXISTS request_nonces (id TEXT PRIMARY KEY, expires_at INTEGER NOT NULL)",
@@ -200,7 +201,7 @@ function handleTopLevelError(error, request) {
     return jsonResponse(error.status, error.payload || { success: false, message: error.message });
   }
 
-  console.error("Unhandled worker error", error);
+  logError("Unhandled worker error", error);
 
   const message = "Internal Server Error";
   if (shouldReturnHtmlError(request)) {
@@ -538,17 +539,40 @@ async function handleImportAll(request, env, encryptionSecret) {
   }, encryptionSecret);
 }
 
+const SCHEMA_OBJECTS = SCHEMA_STATEMENTS.map((sql) => sql.match(/IF NOT EXISTS (\w+)/)[1]);
+const SCHEMA_RETRY_DELAYS_MS = [200, 800];
+
+// Read-only, so an already initialized database never needs a write on cold start.
+async function isSchemaReady(database) {
+  const { results } = await database.prepare("SELECT name, sql FROM sqlite_master WHERE type IN ('table', 'index')").all();
+  const existing = new Map(results.map((row) => [row.name, row.sql || '']));
+  return SCHEMA_OBJECTS.every((name) => existing.has(name)) && /\brevision\b/.test(existing.get('cookie_records'));
+}
+
+async function initializeSchema(database) {
+  if (await isSchemaReady(database)) return;
+  await database.batch(SCHEMA_STATEMENTS.map((statement) => database.prepare(statement)));
+  const { results } = await database.prepare('PRAGMA table_info(cookie_records)').all();
+  if (!results.some((column) => column.name === 'revision')) {
+    try { await database.prepare('ALTER TABLE cookie_records ADD COLUMN revision INTEGER NOT NULL DEFAULT 1').run(); }
+    catch (error) {
+      const check = await database.prepare('PRAGMA table_info(cookie_records)').all();
+      if (!check.results.some((column) => column.name === 'revision')) throw error;
+    }
+  }
+}
+
 async function ensureSchema(database) {
   let promise = schemaPromises.get(database);
   if (!promise) {
     promise = (async () => {
-      await database.batch(SCHEMA_STATEMENTS.map((statement) => database.prepare(statement)));
-      const { results } = await database.prepare('PRAGMA table_info(cookie_records)').all();
-      if (!results.some((column) => column.name === 'revision')) {
-        try { await database.prepare('ALTER TABLE cookie_records ADD COLUMN revision INTEGER NOT NULL DEFAULT 1').run(); }
+      // Every step is idempotent, so transient D1 failures are safe to retry.
+      for (let attempt = 0; ; attempt++) {
+        try { return await initializeSchema(database); }
         catch (error) {
-          const check = await database.prepare('PRAGMA table_info(cookie_records)').all();
-          if (!check.results.some((column) => column.name === 'revision')) throw error;
+          logError(`Schema initialization failed (attempt ${attempt + 1})`, error);
+          if (attempt >= SCHEMA_RETRY_DELAYS_MS.length) throw error;
+          await new Promise((resolve) => setTimeout(resolve, SCHEMA_RETRY_DELAYS_MS[attempt]));
         }
       }
     })();
@@ -558,21 +582,39 @@ async function ensureSchema(database) {
   return promise;
 }
 
+// Workers Logs drops the message of a raw Error argument; log it as explicit fields.
+function logError(label, error) {
+  console.error(label, {
+    error: error instanceof Error ? error.message : String(error),
+    cause: error?.cause ? String(error.cause.message || error.cause) : undefined,
+    stack: error?.stack,
+  });
+}
+
+// Keep the last deleted revision without retaining the original ID, URL or cookies.
+async function revisionHistoryKey(id) {
+  const bytes = encoder.encode('cookie-share/revision/' + id);
+  return base64UrlEncode(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)));
+}
+
 async function buildUpsertStatement(database, record, now) {
   const revision = record.expectedRevision;
   if (revision !== undefined && (!Number.isSafeInteger(revision) || revision < 1)) throw plainError(400, 'Invalid expectedRevision');
-  const conflict = record.createOnly ? 'ON CONFLICT(id) DO NOTHING' : `ON CONFLICT(id) DO UPDATE SET
-    url = excluded.url, host = excluded.host, cookies_json = excluded.cookies_json,
-    updated_at = excluded.updated_at, revision = cookie_records.revision + 1
-    ${revision !== undefined ? 'WHERE cookie_records.revision = ?' : ''}`;
   // A conditional update must not recreate a concurrently deleted record.
   if (revision !== undefined && !record.createOnly) {
     return database.prepare('UPDATE cookie_records SET url = ?, host = ?, cookies_json = ?, updated_at = ?, revision = revision + 1 WHERE id = ? AND revision = ?')
       .bind(record.url, record.host, await encodeStoredCookies(database, record.id, record.cookies), now, record.id, revision);
   }
-  return database.prepare(`INSERT INTO cookie_records (id, url, host, cookies_json, created_at, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?) ${conflict}`)
-    .bind(record.id, record.url, record.host, await encodeStoredCookies(database, record.id, record.cookies), record.createdAt || now, record.updatedAt || now);
+  const conflict = record.createOnly ? 'ON CONFLICT(id) DO NOTHING' : `ON CONFLICT(id) DO UPDATE SET
+    url = excluded.url, host = excluded.host, cookies_json = excluded.cookies_json,
+    updated_at = excluded.updated_at, revision = cookie_records.revision + 1`;
+  // Resolve the next revision inside the INSERT, including for legacy writes and imports.
+  return database.prepare(`INSERT INTO cookie_records (id, url, host, cookies_json, created_at, updated_at, revision)
+    VALUES (?, ?, ?, ?, ?, ?, COALESCE(
+      (SELECT last_revision + 1 FROM cookie_revision_history WHERE id_hash = ?), 1
+    )) ${conflict}`)
+    .bind(record.id, record.url, record.host, await encodeStoredCookies(database, record.id, record.cookies),
+      record.createdAt || now, record.updatedAt || now, await revisionHistoryKey(record.id));
 }
 
 async function upsertCookieRecord(database, record) {
@@ -644,7 +686,14 @@ async function listCookieRecordsWithPayload(database) {
 }
 
 async function deleteCookieRecord(database, id) {
-  await database.prepare("DELETE FROM cookie_records WHERE id = ?").bind(id).run();
+  // Both statements commit together. Repeated deletes of a missing ID are no-ops.
+  await database.batch([
+    database.prepare(`INSERT INTO cookie_revision_history (id_hash, last_revision)
+      SELECT ?, revision FROM cookie_records WHERE id = ?
+      ON CONFLICT(id_hash) DO UPDATE SET last_revision = MAX(last_revision, excluded.last_revision)`)
+      .bind(await revisionHistoryKey(id), id),
+    database.prepare('DELETE FROM cookie_records WHERE id = ?').bind(id),
+  ]);
 }
 
 function normalizeImportRecord(record) {
@@ -953,11 +1002,13 @@ async function deriveAesKey(secret, salt) {
 }
 
 function base64UrlEncode(bytes) {
-  let binary = "";
-  for (const value of bytes) {
-    binary += String.fromCharCode(value);
+  // Keep large backups off the per-byte string path. Only the final block may need padding.
+  const blocks = [];
+  const size = 3 * 8192;
+  for (let i = 0; i < bytes.length; i += size) {
+    blocks.push(btoa(String.fromCharCode(...bytes.subarray(i, i + size))));
   }
-  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+  return blocks.join("").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
 }
 
 function base64UrlDecode(value) {
@@ -977,7 +1028,7 @@ async function encryptedJsonResponse(status, body, secret) {
 
 async function handleRequestError(error, routeSecret, useEncryptedResponse) {
   if (!(error instanceof HttpError)) {
-    console.error("Unhandled worker error", error);
+    logError("Unhandled worker error", error);
     error = new HttpError(500, "Internal Server Error", {
       success: false,
       error: "Internal Server Error",
@@ -1192,6 +1243,7 @@ function handleAdminPage(basePath, runtimeConfig) {
       let expiryTimer;
       let listOffset = 0;
       let nextOffset = null;
+      let pendingImport = null;
       let editRevision = null;
       let editId = null;
       let rawDialog;
@@ -1275,6 +1327,7 @@ function handleAdminPage(basePath, runtimeConfig) {
       async function logout() {
         const headers = adminHeaders();
         adminPassword = ''; csrfToken = ''; clearTimeout(expiryTimer);
+        pendingImport = null;
         localStorage.removeItem(PASSWORD_KEY);
         document.getElementById('panels').hidden = true;
         document.getElementById('cookieTableBody').replaceChildren();
@@ -1292,11 +1345,13 @@ function handleAdminPage(basePath, runtimeConfig) {
       }
 
       function base64UrlEncode(bytes) {
-        let binary = "";
-        for (const value of bytes) {
-          binary += String.fromCharCode(value);
+        // Keep large backups off the per-byte string path. Only the final block may need padding.
+        const blocks = [];
+        const size = 3 * 8192;
+        for (let i = 0; i < bytes.length; i += size) {
+          blocks.push(btoa(String.fromCharCode(...bytes.subarray(i, i + size))));
         }
-        return btoa(binary).replace(/\\+/g, "-").replace(/\\//g, "_").replace(/=+$/g, "");
+        return blocks.join("").replace(/\\+/g, "-").replace(/\\//g, "_").replace(/=+$/g, "");
       }
 
       function base64UrlDecode(value) {
@@ -1480,14 +1535,7 @@ function handleAdminPage(basePath, runtimeConfig) {
           actionCell.appendChild(button);
           const edit = document.createElement('button');
           edit.className = 'btn btn-xs'; edit.type = 'button'; edit.textContent = '编辑';
-          edit.onclick = () => requestEncryptedJson('/admin/record/' + encodeURIComponent(cookie.id)).then((data) => {
-            editId = data.record.id; editRevision = data.record.revision;
-            document.getElementById('updateId').value = editId;
-            document.getElementById('updateUrl').value = data.record.url;
-            document.getElementById('updateCookies').value = JSON.stringify(data.record.cookies, null, 2);
-            document.querySelector('[data-tab="update"]').click();
-            document.getElementById('updateId').focus();
-          }).catch(showError);
+          edit.onclick = () => loadForEdit(cookie.id).catch(showError);
           actionCell.appendChild(edit);
           row.append(idCell, urlCell, rawCell, actionCell);
           tbody.appendChild(row);
@@ -1516,26 +1564,47 @@ function handleAdminPage(basePath, runtimeConfig) {
         }
       }
 
+      async function loadForEdit(id) {
+        const form = document.getElementById('updateForm');
+        if (form.inert) return;
+        form.inert = true;
+        try {
+          const { record } = await requestEncryptedJson('/admin/record/' + encodeURIComponent(id));
+          editId = record.id;
+          editRevision = record.revision;
+          document.getElementById('updateId').value = editId;
+          document.getElementById('updateUrl').value = record.url;
+          document.getElementById('updateCookies').value = JSON.stringify(record.cookies, null, 2);
+          document.querySelector('[data-tab="update"]').click();
+        } finally {
+          form.inert = false;
+        }
+        document.getElementById('updateId').focus();
+      }
+
       async function updateCookie(event) {
         event.preventDefault();
+        const form = document.getElementById('updateForm');
+        if (form.inert) return;
+        form.inert = true;
         try {
+          // Capture the entire edit before awaiting a lookup for a manually entered ID.
           const key = document.getElementById('updateId').value.trim();
-          const existing = await requestEncryptedJson('/admin/record/' + encodeURIComponent(key));
-          const revision = editId === key && editRevision !== null ? editRevision : existing.record.revision;
-          const result = await requestEncryptedJson("/admin/update", {
-            method: "PUT",
-            body: {
-              key: document.getElementById("updateId").value.trim(),
-              url: document.getElementById("updateUrl").value.trim(),
-              value: parseCookieJson("updateCookies"),
-              expectedRevision: revision,
-            },
-          });
-          document.getElementById("updateForm").reset();
+          const url = document.getElementById('updateUrl').value.trim();
+          const value = parseCookieJson('updateCookies');
+          const expectedRevision = editId === key && editRevision !== null
+            ? editRevision
+            : (await requestEncryptedJson('/admin/record/' + encodeURIComponent(key))).record.revision;
+          await requestEncryptedJson('/admin/update', { method: 'PUT', body: { key, url, value, expectedRevision } });
+          form.reset();
+          editId = null;
+          editRevision = null;
           setStatus("更新成功。");
           await loadCookies();
         } catch (error) {
           showError(error);
+        } finally {
+          form.inert = false;
         }
       }
 
@@ -1618,30 +1687,89 @@ function handleAdminPage(basePath, runtimeConfig) {
         setStatus("导出成功。");
       }
 
+      function planImport(records) {
+        // The 8 MiB limit applies to the entire encrypted JSON request. Reserve the
+        // unpadded base64url salt/IV, JSON framing and the 16-byte AES-GCM tag.
+        const header = JSON.stringify({ version: VERSION, salt: '', iv: '', payload: '' }).length + 22 + 16;
+        const maxBytes = Math.floor((${MAX_BODY_BYTES} - header) * 3 / 4) - 16;
+        const maxRows = 40; // Leave headroom for admin/session queries on D1's free tier.
+        const empty = JSON.stringify({ records: [] }).length;
+        const batches = [];
+        let bytes = empty;
+        let batch = [];
+        for (const record of records) {
+          const size = encoder.encode(JSON.stringify(record)).byteLength;
+          if (empty + size > maxBytes) throw new Error('单条记录超出请求大小限制，尚未导入任何记录。');
+          if (batch.length >= maxRows || bytes + size + (batch.length ? 1 : 0) > maxBytes) {
+            batches.push(batch);
+            batch = [];
+            bytes = empty;
+          }
+          bytes += size + (batch.length ? 1 : 0);
+          batch.push(record);
+        }
+        if (batch.length) batches.push(batch);
+        return batches;
+      }
+
       async function importAll() {
-        const file = document.getElementById("importFile").files[0];
-        if (!file) {
-          throw new Error("请先选择导入文件。");
-        }
-
-        let payload;
+        ensureCredentials();
+        const input = document.getElementById('importFile');
+        const button = document.getElementById('importAll');
+        if (button.disabled) return;
+        const file = input.files[0];
+        if (!file) throw new Error('请先选择导入文件。');
+        button.disabled = input.disabled = true;
         try {
-          payload = JSON.parse(await file.text());
-        } catch {
-          throw new Error("导入文件不是合法 JSON。");
-        }
+          let payload;
+          try {
+            payload = JSON.parse(await file.text());
+          } catch {
+            throw new Error('导入文件不是合法 JSON。');
+          }
 
-        const isNewBackup = payload?.format === 'cookie-share-backup' && payload.backupVersion === 2;
-        const envelope = isNewBackup ? payload.envelope : payload;
-        if (!isEnvelope(envelope)) throw new Error('导入文件不是合法加密信封。');
-        const password = window.prompt(isNewBackup ? '请输入备份密码' : '请输入创建旧备份时的管理员密码', '');
-        if (password === null) return;
-        const backup = await decryptClientPayload(password, envelope);
-        if (!Array.isArray(backup.records)) throw new Error('备份记录格式错误');
-        if (!window.confirm('将按 ID 合并/覆盖 ' + backup.records.length + ' 条记录。确认已备份现有数据？')) return;
-        const result = await requestEncryptedJson('/admin/import-all', { method: 'POST', body: backup });
-        setStatus("导入成功，已导入 " + result.imported + " 条。");
-        await loadCookies();
+          const isNewBackup = payload?.format === 'cookie-share-backup' && payload.backupVersion === 2;
+          const envelope = isNewBackup ? payload.envelope : payload;
+          if (!isEnvelope(envelope)) throw new Error('导入文件不是合法加密信封。');
+          const password = window.prompt(isNewBackup ? '请输入备份密码' : '请输入创建旧备份时的管理员密码', '');
+          if (password === null) return;
+          const backup = await decryptClientPayload(password, envelope);
+          if (!Array.isArray(backup?.records)) throw new Error('备份记录格式错误');
+          if (!backup.records.length) return setStatus('备份中没有记录。');
+          const batches = planImport(backup.records);
+          const start = pendingImport?.file === file ? pendingImport.next : 0;
+          const warning = batches.length > 1 ? '共 ' + batches.length + ' 批，每批独立提交，失败时已完成的批次不会回滚。' : '';
+          const resume = start ? '将从第 ' + (start + 1) + ' 批继续。请先核对上次未确认的批次。' : '';
+          if (!window.confirm('将按 ID 合并/覆盖 ' + backup.records.length + ' 条记录。' + warning + resume + '确认已备份现有数据？')) return;
+
+          // Keep only the original File and offset in memory. On retry, decrypt again
+          // and resume at the first unconfirmed batch of that exact file.
+          let imported = 0;
+          for (let i = 0; i < batches.length; i++) {
+            const records = batches[i];
+            if (i >= start) {
+              ensureCredentials();
+              pendingImport = { file, next: i };
+              setStatus('正在导入第 ' + (i + 1) + '/' + batches.length + ' 批，已确认 ' + imported + ' 条。');
+              try {
+                const result = await requestEncryptedJson('/admin/import-all', { method: 'POST', body: { records } });
+                if (!result.success || result.imported !== records.length) throw new Error('导入条数不匹配。');
+              } catch (error) {
+                throw new Error('已确认 ' + imported + ' 条，第 ' + (i + 1) + ' 批结果未确认。请核对后保留当前文件重试。' + error.message);
+              }
+            }
+            imported += records.length;
+          }
+          pendingImport = null;
+          try {
+            await loadCookies();
+          } catch (error) {
+            return setStatus('已导入 ' + imported + ' 条，但刷新列表失败。' + error.message, true);
+          }
+          setStatus('导入成功，已导入 ' + imported + ' 条。');
+        } finally {
+          button.disabled = input.disabled = false;
+        }
       }
     </script>
   </body>

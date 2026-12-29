@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## 0.7.5 — recovery, concurrent edits and large backups
+
+- Userscript: keep the last useful snapshot on an empty clear. New snapshots track the paths and partitions touched by an interrupted switch. Manual recovery retains the original backup until verification succeeds and still accepts v1 snapshots.
+- Userscript: check Secure, explicit SameSite and session attributes even when a page rewrites a non-HttpOnly value. Retry failed capability probes on the next action, keep legacy 404 fallback, and let devices with delete permission delete without a shared secret.
+- Worker: preserve the revision history of deleted IDs across recreation. The admin page freezes a submitted edit and restores large legacy or current backups in bounded batches. Each batch commits separately. Redeploy the Worker for these changes.
+- 油猴脚本：重复清空空列表时保留有效备份。新快照记录切换涉及的路径和分区，手动恢复通过校验后才移除备份，仍可恢复旧版快照。
+- 油猴脚本：页面改写非 HttpOnly Cookie 时仍核对 Secure、显式 SameSite 与会话属性。能力探测失败后下次操作会重试，保留旧版 404 兼容。仅配置设备令牌时按授权删除云端记录。
+- Worker：删除后重建同一 ID 时延续版本号。管理页固定提交时的编辑内容，新旧大备份均可分批恢复，每批独立提交。请重新部署 Worker。
+
+## 0.7.4 — cloud list resilience after idle periods
+
+- Worker: check the D1 schema with a read-only query and only run schema writes when something is missing; retry transient failures during this step. Previously every cold start issued schema writes without a retry, and a failure there surfaced as "Internal Server Error". Requires redeploying the Worker.
+- Worker: error logs now include the underlying error message.
+- Userscript: remove an inline event handler from the Cookie List close button that triggered a (harmless) Content Security Policy error on strict sites.
+- Worker：先用只读查询检查 D1 表结构，仅在缺失时才执行建表写入，并对该步骤的瞬时失败自动重试；此前每次冷启动都会执行且不重试，失败时显示 "Internal Server Error"。需要重新部署 Worker。
+- Worker：错误日志现在包含具体错误信息。
+- 油猴脚本：移除 Cookie List 关闭按钮上的内联事件，消除严格 CSP 网站上的（无害）控制台报错。
+
 ## 0.7.3 — receive no longer fails on cookies the page rewrites
 
 - Fix receiving/switching failing with "Cookie verification failed; the browser did not preserve a cookie or its attributes." on sites whose scripts keep rewriting a cookie (e.g. ChatGPT's Datadog `_dd_s_v2`): the page could overwrite the cookie between writing and verification, which rolled back the whole switch. A non-HttpOnly cookie that is present but already carries a newer value/expiry is now treated as rewritten by the page; HttpOnly cookies (sessions, auth) are still verified strictly. Verification errors now name the cookie.
